@@ -357,39 +357,47 @@ if archivo_comprimido is not None:
 
             es_rar = archivo_comprimido.name.lower().endswith(".rar")
             sufijo = ".rar" if es_rar else ".zip"
-            ruta_temporal = None
 
             try:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=sufijo) as tmp:
-                    tmp.write(archivo_comprimido.getvalue())
-                    ruta_temporal = tmp.name
+                with tempfile.TemporaryDirectory() as carpeta_temp:
+                    ruta_paquete = os.path.join(carpeta_temp, f"paquete{sufijo}")
+                    with open(ruta_paquete, "wb") as f:
+                        f.write(archivo_comprimido.getvalue())
 
-                gestor = rarfile.RarFile(ruta_temporal) if es_rar else zipfile.ZipFile(ruta_temporal, "r")
-                with gestor as contenedor:
-                    for info in contenedor.infolist():
-                        if (hasattr(info, "is_dir") and info.is_dir()) or info.filename.endswith("/"):
+                    carpeta_extraida = os.path.join(carpeta_temp, "contenido")
+                    os.makedirs(carpeta_extraida, exist_ok=True)
+
+                    if es_rar:
+                        rf = rarfile.RarFile(ruta_paquete)
+                        rf.extractall(carpeta_extraida)
+                    else:
+                        with zipfile.ZipFile(ruta_paquete, "r") as zf:
+                            zf.extractall(carpeta_extraida)
+
+                    for raiz, _, archivos in os.walk(carpeta_extraida):
+                        if "__MACOSX" in raiz:
                             continue
+                        for nombre_arch in archivos:
+                            if nombre_arch.startswith("~") or nombre_arch.startswith("."):
+                                continue
 
-                        nombre_interno = info.filename
-                        if "__MACOSX" in nombre_interno or "/.~" in nombre_interno or nombre_interno.startswith("~"):
-                            continue
+                            ruta_completa = os.path.join(raiz, nombre_arch)
+                            ruta_relativa = os.path.relpath(ruta_completa, carpeta_extraida)
+                            nombre_lower = nombre_arch.lower()
 
-                        nombre_lower = nombre_interno.lower()
+                            if "reporte_auditoria" in nombre_lower:
+                                continue
 
-                        if "reporte_auditoria" in nombre_lower:
-                            continue
-
-                        if nombre_lower.endswith(".pdf") and any(
-                            palabra in nombre_lower for palabra in ["sii", "rol", "certificado"]
-                        ):
-                            archivo_pdf_sii = contenedor.read(nombre_interno)
-                        elif nombre_lower.endswith((".xlsx", ".xlsm")):
-                            archivos_excel.append((nombre_interno, contenedor.read(nombre_interno)))
+                            if nombre_lower.endswith(".pdf") and any(
+                                palabra in nombre_lower for palabra in ["sii", "rol", "certificado"]
+                            ):
+                                with open(ruta_completa, "rb") as pdf_f:
+                                    archivo_pdf_sii = pdf_f.read()
+                            elif nombre_lower.endswith((".xlsx", ".xlsm")):
+                                with open(ruta_completa, "rb") as xls_f:
+                                    archivos_excel.append((ruta_relativa, xls_f.read()))
             except Exception as e:
                 st.error(f"No se pudo descomprimir el archivo: {e}")
-            finally:
-                if ruta_temporal and os.path.exists(ruta_temporal):
-                    os.remove(ruta_temporal)
 
             if archivo_pdf_sii:
                 roles_sii = extraer_roles_sii(archivo_pdf_sii)
