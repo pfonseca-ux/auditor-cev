@@ -358,7 +358,7 @@ if archivo_comprimido is not None:
             archivo_comprimido.seek(0)
 
             try:
-                gestor = rarfile.RarFile(archivo_comprimido, "r") if es_rar else zipfile.ZipFile(archivo_comprimido, "r")
+                gestor = rarfile.RarFile(archivo_comprimido) if es_rar else zipfile.ZipFile(archivo_comprimido, "r")
                 with gestor as contenedor:
                     for info in contenedor.infolist():
                         if (hasattr(info, "is_dir") and info.is_dir()) or info.filename.endswith("/"):
