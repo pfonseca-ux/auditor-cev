@@ -1,6 +1,7 @@
 import io
 import os
 import re
+import tempfile
 import zipfile
 from unrar.cffi import rarfile
 import openpyxl
@@ -355,10 +356,15 @@ if archivo_comprimido is not None:
             archivo_pdf_sii = None
 
             es_rar = archivo_comprimido.name.lower().endswith(".rar")
-            archivo_comprimido.seek(0)
+            sufijo = ".rar" if es_rar else ".zip"
+            ruta_temporal = None
 
             try:
-                gestor = rarfile.RarFile(archivo_comprimido) if es_rar else zipfile.ZipFile(archivo_comprimido, "r")
+                with tempfile.NamedTemporaryFile(delete=False, suffix=sufijo) as tmp:
+                    tmp.write(archivo_comprimido.getvalue())
+                    ruta_temporal = tmp.name
+
+                gestor = rarfile.RarFile(ruta_temporal) if es_rar else zipfile.ZipFile(ruta_temporal, "r")
                 with gestor as contenedor:
                     for info in contenedor.infolist():
                         if (hasattr(info, "is_dir") and info.is_dir()) or info.filename.endswith("/"):
@@ -381,6 +387,9 @@ if archivo_comprimido is not None:
                             archivos_excel.append((nombre_interno, contenedor.read(nombre_interno)))
             except Exception as e:
                 st.error(f"No se pudo descomprimir el archivo: {e}")
+            finally:
+                if ruta_temporal and os.path.exists(ruta_temporal):
+                    os.remove(ruta_temporal)
 
             if archivo_pdf_sii:
                 roles_sii = extraer_roles_sii(archivo_pdf_sii)
