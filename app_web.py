@@ -2,7 +2,9 @@ import io
 import os
 import re
 import tempfile
+import unicodedata
 import zipfile
+from collections import Counter
 from unrar.cffi import rarfile
 import openpyxl
 import pandas as pd
@@ -38,17 +40,14 @@ st.markdown(
         font-family: 'Montserrat', sans-serif !important;
     }
 
-    /* Ocultar barra superior y menú de Streamlit */
     header[data-testid="stHeader"] {
         display: none !important;
     }
 
-    /* Ocultar indicador de ejecución ("Stop") */
     [data-testid="stStatusWidget"] {
         display: none !important;
     }
 
-    /* Ocultar pie de página e insignias flotantes */
     footer,
     [class*="viewerBadge"],
     [data-testid="stManageAppButton"],
@@ -58,7 +57,6 @@ st.markdown(
         visibility: hidden !important;
     }
 
-    /* Encabezados */
     h1 {
         color: #0b3c61 !important;
         font-weight: 800 !important;
@@ -75,7 +73,6 @@ st.markdown(
         margin-top: 0.5rem !important;
     }
 
-    /* Caja contenedora del Uploader */
     [data-testid="stFileUploaderDropzone"] {
         background-color: #ffffff !important;
         border: 2px dashed #00529B !important;
@@ -84,7 +81,6 @@ st.markdown(
         box-shadow: 0 4px 12px rgba(0, 82, 155, 0.05);
     }
 
-    /* Botón 'Subir' */
     [data-testid="stFileUploaderDropzone"] button {
         font-size: 0 !important;
         position: relative !important;
@@ -104,7 +100,6 @@ st.markdown(
         visibility: visible !important;
     }
 
-    /* Reemplazo de texto al lado del botón por 'Tamaño máx. de archivo 2GB, .zip - .rar' */
     [data-testid="stFileUploaderDropzone"] button + span,
     [data-testid="stFileUploaderDropzoneInstructions"] > span {
         font-size: 0 !important;
@@ -125,13 +120,11 @@ st.markdown(
         vertical-align: middle !important;
     }
 
-    /* Limpieza cuando el archivo ya está subido */
     [data-testid="stFileUploaderDropzone"]:has([data-testid="stFileUploaderFile"]) [data-testid="stFileUploaderDropzoneInstructions"],
     [data-testid="stFileUploaderDropzone"]:has([data-testid="stFileUploaderFile"]) button:not([data-testid="stFileUploaderFile"] button) {
         display: none !important;
     }
 
-    /* Pastilla del archivo cargado */
     [data-testid="stFileUploaderFile"] small {
         font-size: 12px !important;
         visibility: visible !important;
@@ -156,7 +149,6 @@ st.markdown(
         display: none !important;
     }
 
-    /* Botón Auditar */
     .stButton > button {
         background: linear-gradient(135deg, #00529B 0%, #003366 100%) !important;
         color: #ffffff !important;
@@ -172,7 +164,6 @@ st.markdown(
         box-shadow: 0 6px 14px rgba(0, 51, 102, 0.35) !important;
     }
 
-    /* Tarjetas de métricas */
     [data-testid="stMetric"] {
         background-color: #ffffff;
         border-radius: 10px;
@@ -186,14 +177,32 @@ st.markdown(
 )
 
 # ==========================================
-# 3. FUNCIONES DE PROCESAMIENTO Y AUDITORÍA
+# 3. FUNCIONES DE UTILIDAD Y AUDITORÍA
 # ==========================================
+def normalizar_texto(texto):
+    if not texto:
+        return ""
+    nfd = unicodedata.normalize("NFD", str(texto).strip())
+    sin_tildes = "".join(c for c in nfd if unicodedata.category(c) != "Mn")
+    return re.sub(r"\s+", " ", sin_tildes).strip().lower()
+
+
+def extraer_numero_vivienda(texto):
+    if not texto:
+        return None
+    m_esp = re.search(r"(?:casa|depto|departamento|vivienda|lote|unidad)\s*[-_#°º]?\s*(\d{1,4})\b", normalizar_texto(texto))
+    if m_esp:
+        return str(int(m_esp.group(1)))
+    nums = re.findall(r"\b(\d{1,4})\b", str(texto))
+    if len(nums) > 1 and nums[0] in ("01", "1", "02", "2"):
+        return str(int(nums[1]))
+    return str(int(nums[0])) if nums else None
+
+
 def normalizar_rol(rol_crudo):
-    """Extrae y estandariza el formato MANZANA-PREDIO."""
     if not rol_crudo:
         return None
     texto = str(rol_crudo).strip()
-
     match = re.search(r"\b(\d{1,6})\s*[-–]\s*(\d{1,5})\b", texto)
     if match:
         manzana = int(match.group(1))
@@ -210,7 +219,6 @@ def normalizar_rol(rol_crudo):
 
 
 def extraer_roles_sii(pdf_bytes):
-    """Extrae roles válidos del certificado SII en formato PDF."""
     roles_encontrados = set()
     try:
         lector = PdfReader(io.BytesIO(pdf_bytes))
@@ -230,13 +238,40 @@ def extraer_roles_sii(pdf_bytes):
     return roles_encontrados
 
 
-def auditar_planilla_excel(excel_bytes, nombre_archivo):
-    """Extrae ROL, comuna y dirección priorizando hojas CEV oficiales."""
+def buscar_valores_fila(fila, idx_inicio, max_saltos=8, palabras_prohibidas=None):
+    """Recoge los valores no vacíos a la derecha de la etiqueta (útil para Tipo de Calificación que tiene 2 celdas)."""
+    if palabras_prohibidas is None:
+        palabras_prohibidas = []
+    encontrados = []
+    for j in range(idx_inicio + 1, min(idx_inicio + max_saltos + 1, len(fila))):
+        val = fila[j]
+        if val is not None:
+            s_val = str(val).strip()
+            if s_val and s_val.lower() != "none":
+                s_norm = normalizar_texto(s_val)
+                if not any(p in s_norm for p in palabras_prohibidas):
+                    if s_val not in encontrados:
+                        encontrados.append(s_val)
+    return encontrados
+
+
+def auditar_planilla_excel(excel_bytes, ruta_archivo):
+    nombre_base = os.path.basename(ruta_archivo)
+    num_archivo = extraer_numero_vivienda(nombre_base)
+
     datos = {
-        "archivo": nombre_archivo,
-        "rol": None,
+        "archivo": ruta_archivo,
+        "nombre_base": nombre_base,
+        "tipo_calificacion": "No detectado",
+        "region": "No detectada",
         "comuna": "No detectada",
-        "direccion": "No detectada",
+        "identificacion": "No detectada",
+        "rol": None,
+        "evaluador": "No detectado",
+        "rol_evaluador": "No detectado",
+        "rut_evaluador": "No detectado",
+        "solicitado_por": "No detectado",
+        "rut_mandante": "No detectado",
         "errores": [],
     }
 
@@ -252,49 +287,111 @@ def auditar_planilla_excel(excel_bytes, nombre_archivo):
                 hojas_ordenadas.append(wb[nombre])
 
         for hoja in hojas_ordenadas:
-            if datos["rol"] and datos["comuna"] != "No detectada" and datos["direccion"] != "No detectada":
-                break
-
-            for fila in hoja.iter_rows(max_row=80, values_only=True):
+            for fila in hoja.iter_rows(max_row=60, values_only=True):
                 for i, celda in enumerate(fila):
                     if celda is None:
                         continue
-                    texto_celda = str(celda).strip().upper()
+                    texto_raw = str(celda).strip()
+                    texto_norm = normalizar_texto(texto_raw)
 
-                    if not datos["rol"] and "ROL" in texto_celda:
-                        rol_en_celda = normalizar_rol(texto_celda)
-                        if rol_en_celda:
-                            datos["rol"] = rol_en_celda
-                        else:
-                            for j in range(i + 1, min(i + 6, len(fila))):
-                                if fila[j] is not None and str(fila[j]).strip():
-                                    posible_rol = normalizar_rol(fila[j])
-                                    if posible_rol:
-                                        datos["rol"] = posible_rol
-                                        break
+                    # 1. Tipo de Calificación (puede traer 2 celdas: ej. "Calificación" y "Vivienda nueva")
+                    if datos["tipo_calificacion"] == "No detectado" and texto_norm.startswith("tipo de calificacion"):
+                        vals = buscar_valores_fila(fila, i, max_saltos=8, palabras_prohibidas=["tipo de calificacion"])
+                        if vals:
+                            datos["tipo_calificacion"] = " - ".join(vals[:2])
 
-                    if datos["comuna"] == "No detectada" and "COMUNA" in texto_celda:
-                        for j in range(i + 1, min(i + 5, len(fila))):
-                            val = fila[j]
-                            if val is not None and str(val).strip() and "COMUNA" not in str(val).upper():
-                                datos["comuna"] = str(val).strip()
-                                break
+                    # 2. Región
+                    elif datos["region"] == "No detectada" and texto_norm == "region":
+                        vals = buscar_valores_fila(fila, i, max_saltos=6, palabras_prohibidas=["region", "comuna", "zona"])
+                        if vals:
+                            datos["region"] = vals[0]
 
-                    if datos["direccion"] == "No detectada" and any(
-                        x in texto_celda for x in ["DIRECCION", "DIRECCIÓN", "CALLE", "UBICACION"]
+                    # 3. Comuna
+                    elif datos["comuna"] == "No detectada" and texto_norm == "comuna":
+                        vals = buscar_valores_fila(fila, i, max_saltos=6, palabras_prohibidas=["comuna", "region", "zona"])
+                        if vals:
+                            datos["comuna"] = vals[0]
+
+                    # 4. Identificación de la vivienda
+                    elif datos["identificacion"] == "No detectada" and "identificacion de la" in texto_norm:
+                        vals = buscar_valores_fila(fila, i, max_saltos=8, palabras_prohibidas=["identificacion"])
+                        if vals:
+                            datos["identificacion"] = vals[0]
+
+                    # 5. Rol vivienda (evitando confundir con "Rol registro de Evaluadores")
+                    elif not datos["rol"] and (
+                        texto_norm in ("rol vivienda", "rol", "rol sii", "rol de avaluo")
+                        or (texto_norm.startswith("rol") and "evaluador" not in texto_norm and "registro" not in texto_norm)
                     ):
-                        for j in range(i + 1, min(i + 5, len(fila))):
-                            val = fila[j]
-                            if val is not None and str(val).strip():
-                                val_u = str(val).upper()
-                                if not any(x in val_u for x in ["DIRECCION", "DIRECCIÓN", "CALLE"]):
-                                    datos["direccion"] = str(val).strip()
-                                    break
+                        vals = buscar_valores_fila(fila, i, max_saltos=6)
+                        if vals:
+                            posible_rol = normalizar_rol(vals[0])
+                            if posible_rol:
+                                datos["rol"] = posible_rol
+
+                    # 6. Evaluador energético
+                    elif datos["evaluador"] == "No detectado" and "evaluador energetico" in texto_norm:
+                        vals = buscar_valores_fila(fila, i, max_saltos=6, palabras_prohibidas=["evaluador"])
+                        if vals:
+                            datos["evaluador"] = vals[0]
+
+                    # 7. Rol registro de Evaluadores
+                    elif datos["rol_evaluador"] == "No detectado" and "rol registro de evaluador" in texto_norm:
+                        vals = buscar_valores_fila(fila, i, max_saltos=6, palabras_prohibidas=["rol registro"])
+                        if vals:
+                            datos["rol_evaluador"] = vals[0]
+
+                    # 8. RUT Evaluador
+                    elif datos["rut_evaluador"] == "No detectado" and "rut evaluador" in texto_norm:
+                        vals = buscar_valores_fila(fila, i, max_saltos=6, palabras_prohibidas=["rut evaluador"])
+                        if vals:
+                            datos["rut_evaluador"] = vals[0]
+
+                    # 9. Solicitado por
+                    elif datos["solicitado_por"] == "No detectado" and texto_norm.startswith("solicitado por"):
+                        vals = buscar_valores_fila(fila, i, max_saltos=6, palabras_prohibidas=["solicitado por"])
+                        if vals:
+                            datos["solicitado_por"] = vals[0]
+
+                    # 10. RUT Mandante
+                    elif datos["rut_mandante"] == "No detectado" and "rut mandante" in texto_norm:
+                        vals = buscar_valores_fila(fila, i, max_saltos=6, palabras_prohibidas=["rut mandante"])
+                        if vals:
+                            datos["rut_mandante"] = vals[0]
 
         wb.close()
 
+        # Validaciones de campos obligatorios por planilla
+        if datos["tipo_calificacion"] == "No detectado":
+            datos["errores"].append("Falta 'Tipo de Calificación'.")
+        if datos["region"] == "No detectada":
+            datos["errores"].append("Falta 'Región'.")
+        if datos["comuna"] == "No detectada":
+            datos["errores"].append("Falta 'Comuna'.")
+
+        if datos["identificacion"] == "No detectada":
+            datos["errores"].append("Falta 'Identificación de la vivienda'.")
+        elif num_archivo:
+            num_interior = extraer_numero_vivienda(datos["identificacion"])
+            if num_interior and num_interior != num_archivo:
+                datos["errores"].append(
+                    f"Desfase vivienda: archivo dice '{num_archivo}' pero interior dice '{datos['identificacion']}'."
+                )
+
         if not datos["rol"]:
-            datos["errores"].append("No se encontró celda con ROL asignado.")
+            datos["errores"].append("Falta 'Rol vivienda'.")
+
+        if datos["evaluador"] == "No detectado":
+            datos["errores"].append("Falta 'Evaluador energético'.")
+        if datos["rol_evaluador"] == "No detectado":
+            datos["errores"].append("Falta 'Rol registro de Evaluadores'.")
+        if datos["rut_evaluador"] == "No detectado":
+            datos["errores"].append("Falta 'RUT Evaluador'.")
+
+        if datos["solicitado_por"] == "No detectado":
+            datos["errores"].append("Falta 'Solicitado por'.")
+        if datos["rut_mandante"] == "No detectado":
+            datos["errores"].append("Falta 'RUT Mandante'.")
 
     except Exception as e:
         datos["errores"].append(f"Archivo ilegible o dañado ({str(e)}).")
@@ -303,7 +400,6 @@ def auditar_planilla_excel(excel_bytes, nombre_archivo):
 
 
 def generar_excel_reporte(df_resultados):
-    """Genera el reporte consolidado formateado en memoria."""
     salida = io.BytesIO()
     with pd.ExcelWriter(salida, engine="openpyxl") as writer:
         df_resultados.to_excel(writer, index=False, sheet_name="Auditoria_CEV")
@@ -312,7 +408,7 @@ def generar_excel_reporte(df_resultados):
         for col in hoja.columns:
             longitud_maxima = max(len(str(celda.value or "")) for celda in col)
             nombre_columna = col[0].column_letter
-            hoja.column_dimensions[nombre_columna].width = max(longitud_maxima + 4, 15)
+            hoja.column_dimensions[nombre_columna].width = min(max(longitud_maxima + 4, 15), 55)
 
     return salida.getvalue()
 
@@ -337,8 +433,8 @@ else:
 
 st.markdown("### Control previo para carga masiva en el Sistema de Calificación Energética de Viviendas")
 st.markdown(
-    "Herramienta de control de calidad, correlatividad de ROL, consistencia de datos generales "
-    "y validación automática contra el Certificado de Asignación de Roles del SII."
+    "Auditoría de parámetros fijos del proyecto: Tipo de Calificación, Región/Comuna, "
+    "Identificación, ROL Vivienda (vs. SII), datos del Evaluador y datos del Mandante."
 )
 
 archivo_comprimido = st.file_uploader(
@@ -349,7 +445,7 @@ archivo_comprimido = st.file_uploader(
 
 if archivo_comprimido is not None:
     if st.button("🚀 Auditar Lote de Planillas CEV"):
-        with st.spinner("Procesando paquete comprimido y cruzando información..."):
+        with st.spinner("Procesando paquete comprimido y auditando parámetros..."):
             roles_sii = set()
             planillas_datos = []
             archivos_excel = []
@@ -415,10 +511,24 @@ if archivo_comprimido is not None:
         if not planillas_datos:
             st.error("No se encontraron planillas Excel (.xlsx / .xlsm) válidas dentro del paquete subido.")
         else:
-            conteo_roles = {}
-            for p in planillas_datos:
-                if p["rol"]:
-                    conteo_roles[p["rol"]] = conteo_roles.get(p["rol"], 0) + 1
+            # =========================================================
+            # AUDITORÍA DE CONSISTENCIA DEL PROYECTO (PARÁMETROS FIJOS)
+            # =========================================================
+            def valor_predominante(campo, ignorar):
+                vals = [p[campo] for p in planillas_datos if p[campo] and p[campo] != ignorar]
+                return Counter(vals).most_common(1)[0][0] if vals else None
+
+            conteo_roles = Counter(p["rol"] for p in planillas_datos if p["rol"])
+            conteo_ident = Counter(normalizar_texto(p["identificacion"]) for p in planillas_datos if p["identificacion"] != "No detectada")
+
+            tipo_calif_base = valor_predominante("tipo_calificacion", "No detectado")
+            region_base = valor_predominante("region", "No detectada")
+            comuna_base = valor_predominante("comuna", "No detectada")
+            evaluador_base = valor_predominante("evaluador", "No detectado")
+            rol_eval_base = valor_predominante("rol_evaluador", "No detectado")
+            rut_eval_base = valor_predominante("rut_evaluador", "No detectado")
+            mandante_base = valor_predominante("solicitado_por", "No detectado")
+            rut_mandante_base = valor_predominante("rut_mandante", "No detectado")
 
             filas_resumen = []
             total_aprobadas = 0
@@ -427,11 +537,34 @@ if archivo_comprimido is not None:
             for p in planillas_datos:
                 errores = list(p["errores"])
 
+                # 1. ROL Vivienda (duplicados y cruce SII)
                 if p["rol"]:
                     if conteo_roles[p["rol"]] > 1:
                         errores.append(f"ROL duplicado en lote ({conteo_roles[p['rol']]} planillas con ROL {p['rol']}).")
                     if roles_sii and p["rol"] not in roles_sii:
                         errores.append(f"ROL {p['rol']} no figura en el Certificado SII.")
+
+                # 2. Identificación duplicada
+                ident_norm = normalizar_texto(p["identificacion"])
+                if p["identificacion"] != "No detectada" and conteo_ident[ident_norm] > 1:
+                    errores.append(f"Identificación '{p['identificacion']}' repetida en {conteo_ident[ident_norm]} planillas.")
+
+                # 3. Consistencia de parámetros fijos del proyecto
+                chequeos_fijos = [
+                    ("tipo_calificacion", tipo_calif_base, "No detectado", "Tipo de Calificación"),
+                    ("region", region_base, "No detectada", "Región"),
+                    ("comuna", comuna_base, "No detectada", "Comuna"),
+                    ("evaluador", evaluador_base, "No detectado", "Evaluador energético"),
+                    ("rol_evaluador", rol_eval_base, "No detectado", "Rol registro Evaluadores"),
+                    ("rut_evaluador", rut_eval_base, "No detectado", "RUT Evaluador"),
+                    ("solicitado_por", mandante_base, "No detectado", "Solicitado por"),
+                    ("rut_mandante", rut_mandante_base, "No detectado", "RUT Mandante"),
+                ]
+
+                for clave, val_proyecto, val_vacio, etiqueta in chequeos_fijos:
+                    if val_proyecto and p[clave] != val_vacio:
+                        if normalizar_texto(p[clave]) != normalizar_texto(val_proyecto):
+                            errores.append(f"{etiqueta} ('{p[clave]}') difiere del lote ('{val_proyecto}').")
 
                 estado = "❌ Observado" if errores else "✅ Listo para CEV"
                 if errores:
@@ -441,10 +574,13 @@ if archivo_comprimido is not None:
 
                 filas_resumen.append(
                     {
-                        "Archivo": p["archivo"],
-                        "ROL Detectado": p["rol"] if p["rol"] else "No detectado",
-                        "Comuna": p["comuna"],
-                        "Dirección": p["direccion"],
+                        "Archivo": p["nombre_base"],
+                        "Identificación": p["identificacion"],
+                        "ROL Vivienda": p["rol"] if p["rol"] else "No detectado",
+                        "Tipo Calificación": p["tipo_calificacion"],
+                        "Región / Comuna": f"{p['region']} / {p['comuna']}",
+                        "Evaluador": f"{p['evaluador']} (Rol: {p['rol_evaluador']} | RUT: {p['rut_evaluador']})",
+                        "Mandante": f"{p['solicitado_por']} (RUT: {p['rut_mandante']})",
                         "Estado": estado,
                         "Detalle Observaciones": " | ".join(errores) if errores else "Sin inconsistencias detectadas",
                     }
@@ -453,10 +589,11 @@ if archivo_comprimido is not None:
             df_resultados = pd.DataFrame(filas_resumen)
 
             st.write("")
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Total Planillas Analizadas", len(planillas_datos))
-            col2.metric("Aprobadas para Carga", total_aprobadas)
+            col1, col2, col3, col4 = st.columns(4)
+            col1.metric("Total Planillas", len(planillas_datos))
+            col2.metric("Listas para CEV", total_aprobadas)
             col3.metric("Con Observaciones", total_observadas)
+            col4.metric("Roles en Certificado SII", len(roles_sii) if roles_sii else "Sin PDF SII")
 
             st.write("")
             excel_descargable = generar_excel_reporte(df_resultados)
