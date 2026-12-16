@@ -2,7 +2,7 @@ import io
 import os
 import re
 import zipfile
-import rarfile
+from unrar.cffi import rarfile
 import openpyxl
 import pandas as pd
 from pypdf import PdfReader
