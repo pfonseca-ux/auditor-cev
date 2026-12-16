@@ -1,2 +1,5 @@
-unar
-p7zip-full
+streamlit
+openpyxl
+pypdf
+pandas
+unrar-cffi
