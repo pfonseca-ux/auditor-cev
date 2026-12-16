@@ -1,5 +1,2 @@
-streamlit
-openpyxl
-pypdf
-pandas
-rarfile
+unar
+p7zip-full
