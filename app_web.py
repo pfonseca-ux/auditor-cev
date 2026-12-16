@@ -364,38 +364,44 @@ if archivo_comprimido is not None:
                     with open(ruta_paquete, "wb") as f:
                         f.write(archivo_comprimido.getvalue())
 
-                    carpeta_extraida = os.path.join(carpeta_temp, "contenido")
-                    os.makedirs(carpeta_extraida, exist_ok=True)
-
                     if es_rar:
                         rf = rarfile.RarFile(ruta_paquete)
-                        rf.extractall(carpeta_extraida)
-                    else:
-                        with zipfile.ZipFile(ruta_paquete, "r") as zf:
-                            zf.extractall(carpeta_extraida)
-
-                    for raiz, _, archivos in os.walk(carpeta_extraida):
-                        if "__MACOSX" in raiz:
-                            continue
-                        for nombre_arch in archivos:
-                            if nombre_arch.startswith("~") or nombre_arch.startswith("."):
+                        for info in rf.infolist():
+                            nombre_interno = info.filename
+                            if nombre_interno.endswith("/") or nombre_interno.endswith("\\"):
+                                continue
+                            if "__MACOSX" in nombre_interno or "/.~" in nombre_interno or os.path.basename(nombre_interno).startswith("~"):
                                 continue
 
-                            ruta_completa = os.path.join(raiz, nombre_arch)
-                            ruta_relativa = os.path.relpath(ruta_completa, carpeta_extraida)
-                            nombre_lower = nombre_arch.lower()
-
+                            nombre_lower = nombre_interno.lower()
                             if "reporte_auditoria" in nombre_lower:
                                 continue
 
                             if nombre_lower.endswith(".pdf") and any(
                                 palabra in nombre_lower for palabra in ["sii", "rol", "certificado"]
                             ):
-                                with open(ruta_completa, "rb") as pdf_f:
-                                    archivo_pdf_sii = pdf_f.read()
+                                archivo_pdf_sii = rf.read(nombre_interno)
                             elif nombre_lower.endswith((".xlsx", ".xlsm")):
-                                with open(ruta_completa, "rb") as xls_f:
-                                    archivos_excel.append((ruta_relativa, xls_f.read()))
+                                archivos_excel.append((nombre_interno, rf.read(nombre_interno)))
+                    else:
+                        with zipfile.ZipFile(ruta_paquete, "r") as zf:
+                            for info in zf.infolist():
+                                if info.is_dir() or info.filename.endswith("/"):
+                                    continue
+                                nombre_interno = info.filename
+                                if "__MACOSX" in nombre_interno or "/.~" in nombre_interno or os.path.basename(nombre_interno).startswith("~"):
+                                    continue
+
+                                nombre_lower = nombre_interno.lower()
+                                if "reporte_auditoria" in nombre_lower:
+                                    continue
+
+                                if nombre_lower.endswith(".pdf") and any(
+                                    palabra in nombre_lower for palabra in ["sii", "rol", "certificado"]
+                                ):
+                                    archivo_pdf_sii = zf.read(nombre_interno)
+                                elif nombre_lower.endswith((".xlsx", ".xlsm")):
+                                    archivos_excel.append((nombre_interno, zf.read(nombre_interno)))
             except Exception as e:
                 st.error(f"No se pudo descomprimir el archivo: {e}")
 
